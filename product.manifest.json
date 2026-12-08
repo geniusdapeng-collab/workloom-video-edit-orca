@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "workloom.product/v1",
+  "productId": "workloom-video-edit-orca",
+  "role": "industry",
+  "displayName": "WorkLoom Edit ORCA",
+  "packageName": "workloom-video-edit-orca",
+  "repository": "geniusdapeng-collab/workloom-video-edit-orca",
+  "defaultBundle": "geo-growth",
+  "demoWorkspaceSlug": "geo-growth",
+  "demoMemberNo": "MEM-G01",
+  "release": {
+    "appId": "com.geniusdapeng.workloomvideoedit.orca",
+    "channel": "stable",
+    "artifactPrefix": "WorkLoom Edit ORCA",
+    "website": "apps/site"
+  },
+  "desktop": {
+    "portOffset": 863
+  },
+  "clients": {
+    "bPc": {
+      "enabled": true,
+      "entry": "apps/web"
+    },
+    "bMobile": {
+      "enabled": true,
+      "entry": "apps/webb"
+    },
+    "cMobile": {
+      "enabled": true,
+      "entry": "apps/webc"
+    }
+  }
+}
