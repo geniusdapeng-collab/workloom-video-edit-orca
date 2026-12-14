@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseEditLoopbackApi, withVerifiedEditService } from './edit-service-session.mjs';
+import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from './codex-video-route.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../../..');
 const SCHEMA = 'workloom.edit-agent-workflow/v1';
@@ -41,7 +42,7 @@ function authPresent(env) {
 /** Workers inherit only the configuration needed for their phase, never the office client's ambient credentials. */
 export function selectEditAgentEnvironment(env, phase) {
   const runtime = /^(?:PATH|HOME|USERPROFILE|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|SYSTEMROOT|COMSPEC|WL_FFMPEG|WL_FFPROBE|FFMPEG_PATH|FFPROBE_PATH|WORKLOOM_(?:COLOR|BGM)_HOME|WORKLOOM_(?:BGM|SUBTITLE|POST|ENHANCE)_FF(?:MPEG|PROBE)_PATH)$/u;
-  const shared = new Set(['WORKLOOM_ACCESS_TOKEN', 'WORKLOOM_BASE_URL', 'WORKLOOM_EDIT_JOBS_ROOT', 'WORKLOOM_EDIT_STUDIO_ROOT']);
+  const shared = new Set(['WORKLOOM_ACCESS_TOKEN', 'WORKLOOM_BASE_URL', 'WORKLOOM_EDIT_JOBS_ROOT', 'WORKLOOM_EDIT_STUDIO_ROOT', 'WORKLOOM_MEDIA_DIR']);
   const budget = new Set(['WORKLOOM_BUDGET_GATEWAY_TOKEN', 'WORKLOOM_BUDGET_TASK_ID', 'WORKLOOM_BUDGET_APPROVED_MICRO_CNY', 'LLM_BASE_URL', 'ARK_BASE_URL']);
   return { ...Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === 'string'
     && (runtime.test(name) || phase !== 'plan' && shared.has(name) || phase === 'continue' && budget.has(name)))), WORKLOOM_DEV_AUTO_LOGIN: '0' };
@@ -120,13 +121,19 @@ async function plan(input, root, env) {
 }
 function native(root, args, env) { return childJson(root, ['--import', 'tsx', 'scripts/tools/codex-video-workflow.mjs', ...args],
   selectEditAgentEnvironment(env, args.includes('--continue') ? 'continue' : 'native')); }
-function dispatch(directory, jobId, action, root, env) {
+function mediaAction(action) { return action === 'continue' || action === 'cover'; }
+function designArgs(directory) {
+  const plan = join(directory, 'cover-plan.json'), layer = join(directory, 'cover-title-layer.png');
+  if (!existsSync(plan)) return [];
+  return ['--cover-plan', plan, ...(existsSync(layer) ? ['--cover-title-layer', layer] : [])];
+}
+function dispatch(directory, jobId, action, root, env, servicePostOnly = false) {
   const marker = join(directory, action + '-dispatch.json');
-  try { write(marker, { action, jobId, state: 'dispatch_unknown', authorization: action === 'continue' ? { mediaGeneration: true } : { textGeneration: true }, at: new Date().toISOString() }); }
+  try { write(marker, { action, jobId, ...(servicePostOnly ? { servicePostOnly: true } : {}), state: 'dispatch_unknown', authorization: mediaAction(action) ? { mediaGeneration: true } : { textGeneration: true }, at: new Date().toISOString() }); }
   catch (error) { if (error.code === 'EEXIST') return false; throw new EditAgentError('EDIT_JOB_WRITE_FAILED'); }
   try {
     const worker = spawn(process.execPath, [join(root, 'scripts/tools/edit-agent-worker.mjs'), '--job-id', jobId, '--action', action],
-      { cwd: root, env: selectEditAgentEnvironment(env, action), detached: true, stdio: 'ignore' });
+      { cwd: root, env: selectEditAgentEnvironment(env, servicePostOnly ? 'cover' : action), detached: true, stdio: 'ignore' });
     worker.once('spawn', () => {
       try { write(join(directory, action + '-spawn.json'), { jobId, action, pid: worker.pid, at: new Date().toISOString() }); }
       catch { /* Missing acknowledgement is reported as dispatch_unknown, never replayed. */ }
@@ -170,6 +177,13 @@ async function submit(action, input, env, root) {
   if (action === 'start') await plan({ intent: input.intent, ...(input.brief === undefined ? {} : { brief: input.brief }) }, root, env);
   else check(stringId(input.projectId) && Number.isSafeInteger(input.expectedLatestAttempt) && input.expectedLatestAttempt > 0 && HASH.test(input.planDigest ?? ''), 'EDIT_INPUT_INVALID');
   const id = 'edit.video.workflow.' + action, jobId = 'JOB-' + digest(input.idempotencyKey), base = jobsRoot(env, root), directory = join(base, jobId);
+  if (action === 'start' && requiresHappyWanService(input) && !existsSync(directory)) {
+    await withVerifiedEditService(apiFor(env), env.WORKLOOM_ACCESS_TOKEN, async (_call, service) => {
+      if (service.videoStudio?.serviceFilm === 1) {
+        check(service.videoStudio.renderSigning?.ready === true, 'QUALIFICATION_SIGNING_UNAVAILABLE');
+      }
+    });
+  }
   const operation = { action, input, binding: binding(env) }, requestSha256 = digest(canonical(operation));
   try {
     mkdirSync(directory, { mode: 0o700 });
@@ -191,16 +205,43 @@ async function status(jobId, id, env, root) {
   const { directory, job } = loadJob(jobId, env, root), receipt = join(directory, 'studio-start.json');
   if (existsSync(receipt)) {
     const result = await native(root, ['--status', '--receipt', receipt], env);
+    if (result.delivered === true || result.state === 'finished') {
+      check(result.state === 'finished' && result.delivered === true && result.delivery?.technicalQuality === 'passed'
+        && result.delivery.coverVerified === true && ['prepend', 'overlay', 'standalone', 'none'].includes(result.delivery.coverMode)
+        && HASH.test(result.delivery.manifestSha256 ?? ''), 'EDIT_DELIVERY_UNVERIFIED');
+    }
+    if (result.state === 'delivery_unverified' && result.errorCode === 'DELIVERY_COVER_DRAFT') {
+      if (existsSync(join(directory, 'cover-dispatch.json'))) {
+        const outcome = join(directory, 'cover-result.json');
+        if (existsSync(outcome)) {
+          const record = read(outcome);
+          return envelope(id, 'continuation_blocked', { jobId, code: record.code ?? record.errorCode ?? 'EDIT_COVER_POST_UNVERIFIED',
+            next: ['核对同一作业的本地封面后期回执和设计稿，保留母版草稿。禁止重新生成镜头。'] });
+        }
+        const worker = lifecycle(directory, jobId, 'cover', root);
+        return envelope(id, worker.state === 'pending' ? 'film_starting' : 'film_dispatch_unknown', { jobId, code: worker.code,
+          next: ['edit.video.workflow.status'] });
+      }
+      result.next = ['母版草稿待封面。将设计稿 cover-plan.json 和适用时的 cover-title-layer.png 放在同一私有作业目录，沿用原 jobId 和授权继续本地后期。'];
+    }
     const continuation = join(directory, 'continue-result.json');
-    if (result.state === 'preproduction_archived' && existsSync(join(directory, 'continue-dispatch.json'))) {
+    if (['preproduction_archived', 'service_post_ready'].includes(result.state) && existsSync(join(directory, 'continue-dispatch.json'))) {
       if (existsSync(continuation)) {
         const outcome = read(continuation);
-        return envelope(id, 'continuation_blocked', { jobId, code: outcome.code ?? outcome.errorCode ?? 'EDIT_CONTINUATION_REQUIRES_RECONCILIATION',
-          next: ['Inspect the same job and its native admission error. The adapter will not submit another worker.'] });
+        const code = outcome.code ?? outcome.errorCode ?? 'EDIT_CONTINUATION_REQUIRES_RECONCILIATION';
+        return envelope(id, 'continuation_blocked', { jobId, code,
+          ...(code === HAPPY_WAN_REQUIRED ? { projectId: result.projectId, next: HAPPY_WAN_NEXT }
+            : { next: ['Inspect the same job and its native admission error. The adapter will not submit another worker.'] }) });
       }
       const worker = lifecycle(directory, jobId, 'continue', root);
       return envelope(id, worker.state === 'pending' ? 'film_starting' : 'film_dispatch_unknown', { jobId, code: worker.code,
         next: ['Read the same job and original Film journal; never resubmit an unknown media operation.'] });
+    }
+    if (result.state === 'preproduction_archived' && (requiresHappyWanService(job.input) || requiresHappyWanService(result))) {
+      result.next = HAPPY_WAN_NEXT;
+      if (id === 'edit.video.workflow.continue') {
+        return envelope(id, 'continuation_blocked', { jobId, projectId: result.projectId, code: HAPPY_WAN_REQUIRED, next: HAPPY_WAN_NEXT });
+      }
     }
     return safeOutput(envelope(id, result.state, { ...result, schemaVersion: SCHEMA, capabilityId: id, jobId }), env);
   }
@@ -248,9 +289,14 @@ async function doctor(env, root) {
   let config = false, sharedStudioRoot = false, studioCode = 'EDIT_STUDIO_ROOT_REQUIRED';
   try { jobsRoot(env, root); config = true; } catch { config = false; }
   try { studioRootFor(env, root); sharedStudioRoot = true; studioCode = null; } catch (error) { studioCode = error.code ?? 'EDIT_STUDIO_ROOT_INVALID'; }
+  const renderSigning = { ready: false, code: 'QUALIFICATION_SIGNING_UNVERIFIED' };
   const connection = { ready: false, code: 'EDIT_API_CONFIGURATION_REQUIRED' }, auth = { ready: false, code: 'EDIT_AUTH_NOT_EVALUATED' };
   try {
-    await withVerifiedEditService(apiFor(env), env.WORKLOOM_ACCESS_TOKEN, async call => {
+    await withVerifiedEditService(apiFor(env), env.WORKLOOM_ACCESS_TOKEN, async (call, service) => {
+      if (service.videoStudio?.serviceFilm === 1) {
+        renderSigning.ready = service.videoStudio.renderSigning?.ready === true;
+        renderSigning.code = renderSigning.ready ? null : 'QUALIFICATION_SIGNING_UNAVAILABLE';
+      }
       connection.ready = true; connection.code = null;
       try { await call('video.gen.catalog', { kind: 'video', limit: 1 }); auth.ready = true; auth.code = null; }
       catch (error) { auth.code = error.code ?? 'STUDIO_ACCESS_DENIED'; }
@@ -259,7 +305,7 @@ async function doctor(env, root) {
   return envelope('edit.agent.doctor', 'inspected', { discovery, configuration: { ready: config && sharedStudioRoot,
     code: !config ? 'EDIT_JOBS_ROOT_REQUIRED' : !sharedStudioRoot ? studioCode : null,
     jobsRoot: { ready: config, code: config ? null : 'EDIT_JOBS_ROOT_REQUIRED' }, sharedStudioRoot: { ready: sharedStudioRoot, code: studioCode } }, connection, auth,
-    production: { ready: false, code: 'EDIT_PRODUCTION_AUTHORIZATION_NOT_EVALUATED', existingMediaScope: 'Native workflow requires current source, approval, exact media scope and a provider usage ledger; product-owned call, amount and task-window caps are not imposed by default.' },
+    production: { ready: false, renderSigning, code: 'EDIT_PRODUCTION_AUTHORIZATION_NOT_EVALUATED', existingMediaScope: 'Native workflow requires current source, approval, exact media scope and a provider usage ledger; product-owned call, amount and task-window caps are not imposed by default.' },
     paidCalls: 0, writeOperations: 0, next: ['Configure the named missing setup/auth items, then plan using the original intent and complete brief.', 'Production requires native current source, approvals and task budget admission.'] });
 }
 export async function invokeEditWorkflow(id, input = {}, { env = process.env, root = ROOT } = {}) {
@@ -275,9 +321,12 @@ export async function invokeEditWorkflow(id, input = {}, { env = process.env, ro
       keys(input, ['jobId', 'authorization'], ['jobId', 'authorization']); authorization(input.authorization, 'mediaGeneration'); authPresent(env);
       const { directory } = loadJob(input.jobId, env, root);
       const current = await status(input.jobId, id, env, root);
-      if (current.state !== 'preproduction_archived') { result = current; break; }
+      const cover = current.state === 'delivery_unverified' && current.errorCode === 'DELIVERY_COVER_DRAFT'
+        && designArgs(directory).length > 0;
+      if (!cover && current.state !== 'preproduction_archived' && !(current.state === 'service_post_ready' && current.servicePostOnly === true)) { result = current; break; }
+      if (current.servicePostOnly === true) check(current.postAllowed === true, 'SERVICE_POST_WRITE_DENIED');
       check(existsSync(join(directory, 'studio-start.json')), 'EDIT_NATIVE_RECEIPT_REQUIRED');
-      dispatch(directory, input.jobId, 'continue', root, env);
+      dispatch(directory, input.jobId, cover ? 'cover' : 'continue', root, env, current.servicePostOnly === true);
       result = envelope(id, 'pending', { jobId: input.jobId, next: ['edit.video.workflow.status'] }); break;
     }
     case 'edit.video.workflow.repair_plan': keys(input, ['projectId'], ['projectId']); check(stringId(input.projectId), 'EDIT_INPUT_INVALID'); authPresent(env);
@@ -291,11 +340,11 @@ export async function invokeEditWorkflow(id, input = {}, { env = process.env, ro
 
 /** Worker reopens only its already-fsynced operation; no CLI input can supply an API/path/command. */
 export async function runEditAgentWorker(jobId, action, { env = process.env, root = ROOT } = {}) {
-  check(['start', 'repair', 'continue'].includes(action), 'EDIT_WORKER_ACTION_INVALID');
+  check(['start', 'repair', 'continue', 'cover'].includes(action), 'EDIT_WORKER_ACTION_INVALID');
   root = realpathSync(root);
   const { directory, job } = loadJob(jobId, env, root), marker = read(join(directory, action + '-dispatch.json'));
   check(marker.action === action && marker.jobId === jobId, 'EDIT_JOB_INVALID');
-  authorization(marker.authorization, action === 'continue' ? 'mediaGeneration' : 'textGeneration');
+  authorization(marker.authorization, mediaAction(action) ? 'mediaGeneration' : 'textGeneration');
   const resultFile = join(directory, action + '-result.json');
   try { write(join(directory, action + '-worker.json'), { jobId, action, pid: process.pid, at: new Date().toISOString() }); }
   catch (error) { if (error.code === 'EEXIST') return; throw error; }
@@ -305,8 +354,13 @@ export async function runEditAgentWorker(jobId, action, { env = process.env, roo
       const brief = join(directory, 'brief.json'); write(brief, job.input.brief ?? {});
       result = await native(root, ['--intent', job.input.intent, '--brief', brief, '--execute', '--api', job.binding.api,
         '--receipt', join(directory, 'studio-start.json')], env);
-    } else if (action === 'continue') {
-      result = await native(root, ['--continue', '--receipt', join(directory, 'studio-start.json')], env);
+    } else if (mediaAction(action)) {
+      const serviceOnly = marker.servicePostOnly === true;
+      check(serviceOnly || !requiresHappyWanService(job.input), HAPPY_WAN_REQUIRED);
+      const design = designArgs(directory);
+      if (action === 'cover') check(design.length && (serviceOnly || existsSync(join(directory, 'film-continuation.json'))), 'FILM_COVER_DRAFT_REQUIRED');
+      result = await native(root, ['--continue', '--receipt', join(directory, 'studio-start.json'), ...(serviceOnly ? ['--service-post'] : []), ...design],
+        action === 'cover' || serviceOnly ? selectEditAgentEnvironment(env, 'cover') : env);
     } else {
       check(job.action === 'repair', 'EDIT_JOB_INVALID');
       const { projectId, expectedLatestAttempt, planDigest } = job.input;
@@ -346,7 +400,7 @@ const fields = {
 export const EDIT_WORKFLOW_CAPABILITIES = Object.freeze([
   ...Object.entries(fields).map(([name, [properties, required, operation]]) => ({ id: 'edit.video.workflow.' + name, version: '1.0.0', title: 'Edit ' + name,
     description: name === 'start' || name === 'repair' ? 'Submit one authorized native text operation; retain jobId and query status. Unknown dispatches are never resubmitted.'
-      : name === 'continue' ? 'Continue the same native job under explicit media authorization and existing source, approval and budget gates.'
+      : name === 'continue' ? 'Continue the same native job under explicit media authorization and existing source, approval and budget gates. A verified cover draft resumes locally with the job’s cover-plan.json.'
       : 'Read the native Edit workflow ' + name + '; no automatic paid submission.',
     operation, risk: operation === 'execute' ? 'review' : 'low', dataMode: 'unverified', inputSchema: { type: 'object', properties, required, additionalProperties: false } })),
   { id: 'edit.agent.doctor', version: '1.0.0', title: 'Inspect Edit agent setup', description: 'Inspect discovery, connection and authentication separately from production authorization; no paid calls.',
