@@ -58,6 +58,7 @@ import {
 import { buildServerGateRecord, withGateLedger } from "./gate-ledger-bridge.js";
 import { readApprovedProductionPlan } from "./approved-production-plan.js";
 import { startApprovedSourceRepairWorker } from "./approved-source-worker.js";
+import { selectNarrativeDraft } from "./narrative-revision-selection.js";
 import type { ApprovedSourceScope, VerifiedApprovedSourcePlan } from "./approved-source-plan.js";
 import { createDataMiningExecutor } from "./data-mining-executor.js";
 import { prepareMarketingFacts, finalizeMarketingFacts, toJennyMarketingRaw, type PreparedMarketingFacts } from "./marketing-authority.js";
@@ -1091,6 +1092,14 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
           });
         } else {
           const approvedProductionPlan = approvedProductionPlanFor(structuredPromptPackage);
+          // Only pass explicitly labelled review hints within this attempt.
+          // They can trigger verification, never confer authority on a fact.
+          const realityHints = ["G3_INSIGHT", "G4_PRD"].flatMap(stage => {
+            const proof = gateProofs.get(stage);
+            if (!proof?.approved || !Array.isArray(proof.advisories)) return [];
+            return proof.advisories.filter((line): line is string => typeof line === "string" && /^常识检查/u.test(line.trim()))
+              .slice(0, 8).map(line => ({ stage, note: line.trim().slice(0, 320) }));
+          });
           const packageShots = structuredPromptPackage.map((source) => ({
             source: {
               ...source,
@@ -1112,6 +1121,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               pipelineKind,
               intent: input.intent,
               brief: runInput.metadata?.brief ?? null,
+              ...(realityHints.length ? { realityHints } : {}),
               ...(approvedProductionPlan ? { approvedProductionPlan } : {}),
             },
           });
@@ -1511,6 +1521,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
   let marketingDossierRef: string | undefined;
   const studioConfig: StudioConfig = {
     llm,
+    skillUsageRunId: entry.runId,
     workDir: runWorkDir,
     onApproval,
     onEvent,
@@ -1615,6 +1626,15 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             reviewedG4ArtifactSha256 = undefined;
             marketingGateEvidence?.reset(ctx.attempt);
             completedVendorResult = null;
+            const narrativeDraft = await selectNarrativeDraft({
+              app: getAppPool(), scope: { tenantId: scope.tenantId, workspaceId: scope.workspaceId },
+              projectId: input.projectId, workDir: WORK_DIR,
+              projectCreatedAt: projectMeta?.createdAt ?? null, currentAttempt: ctx.attempt,
+              resumeRequest, resolvedMetadata,
+            }, pipelineKind === "narrative" && !selectedScenePolicy.policy && !portraitOptions.enabled
+              && selectedBuiltinCharacters.mode === "none" && promptContractMode === "enforce"
+              && promptContractModel?.id === "happywan" && maxAttempts === 1 && studioConfig.deferRender === true
+              && PRODUCER_MODE === "review" && process.env.HR_PRODUCER_FALLBACK_APPROVE !== "1");
             /**
              * 断点快照（真机发现的方案缺陷修复，T-2026-0926-0001 留痕）：
              * vendor 在 Phase checkpoint 指纹不匹配时会**删除**自己的 checkpoint
@@ -1650,7 +1670,7 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               marketingDossierRef = path.posix.join("archive", scope.workspaceId, input.projectId, `${marketing.prefix}-dossier`);
             }
             const verifiedRawJson = marketing ? canonicalRenderJson(toJennyMarketingRaw(marketing.raw, marketing.bundle)) : undefined;
-            const studio = g1Approved ? new VideoStudio({ ...studioConfig, ...(marketing ? { dataMining: {
+            const studio = g1Approved ? new VideoStudio({ ...studioConfig, ...(narrativeDraft ? { narrativeDraft } : {}), ...(marketing ? { dataMining: {
               mode: "api", storeRoot: marketing.storeRoot, refresh: true,
               verifiedRaw: { projectId: input.projectId, rawJson: verifiedRawJson!, sha256: renderSha256(verifiedRawJson!), productQuery: marketing.bundle.productQuery,
                 prdAuthority: marketingGateEvidence!.forPrd() },
@@ -1663,6 +1683,17 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
               success: false, stages: {}, confirmations: { hostG1: { approved: false, reason: "producer-rejected(G1_DOSSIER)：本次来源与事实未通过真实监制" } },
             };
             completedVendorResult = r;
+            if (r.success && narrativeDraft) {
+              await narrativeDraft.assertCurrent();
+              const generated = Array.isArray(r.shots) ? r.shots as Record<string, unknown>[] : [];
+              if (generated.length !== narrativeDraft.shots.length || !generated.length
+                || narrativeDraft.shots.some((prior, i) => prior.shotId !== generated[i]?.shotId
+                  || prior.duration !== generated[i]?.duration || prior.prompt === generated[i]?.prompt)
+                || ["G2_THEME", "G3_INSIGHT", "G4_PRD"].some(key => {
+                  const proof = gateProofs.get(key);
+                  return proof?.approved !== true || proof.status !== "passed" || proof.via !== "llm" || proof.degraded !== false;
+                })) throw new Error("NARRATIVE_REVISION_HANDOFF_UNVERIFIED");
+            }
             if (r.success) {
               // vendor 真出图批量模式跳过的是生成前询问；服务必须在实际图片存在后完成 G5。
               const portraitVerdict = await onApproval({ runId: entry.runId, gate: "G5_PORTRAIT", vendorType: "portrait-generation",
@@ -1894,6 +1925,10 @@ function startRunWithLease(scope: Scope, input: StudioRunInput, heldLease?: Proj
             return {
               output: {
                 success: r.success,
+                ...(narrativeDraft ? { narrativeRevision: {
+                  sourceAttempt: narrativeDraft.sourceAttempt, sourceRunId: narrativeDraft.runId,
+                  sourceStageRunId: narrativeDraft.sourceStageRunId, sourceOutputSha256: narrativeDraft.sourceOutputSha256,
+                } } : {}),
                 ...(marketingFacts ? { marketingFactsRef: marketingFacts.ref, marketingFactsSha256: marketingFacts.sha256 } : {}),
                 productionEvidence: { schemaVersion: "workloom.preproduction-authority/v1", issuer: "workloom.studio-worker",
                   tenantId: scope.tenantId, workspaceId: scope.workspaceId, projectId: input.projectId,

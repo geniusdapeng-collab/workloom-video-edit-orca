@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -63,16 +63,18 @@ test('reviewed descriptors expose exactly the seven fixed, typed Edit operations
   for (const item of EDIT_WORKFLOW_CAPABILITIES) assert.equal(item.inputSchema.additionalProperties, false);
   assert.equal(EDIT_WORKFLOW_CAPABILITIES.find(item => item.id.endsWith('.continue')).operation, 'execute');
 });
-test('native phases receive only their runtime, member/bootstrap and per-job relay environment', () => {
+test('native phases receive only their runtime, ORCA member, media directory and per-job relay environment', () => {
   const env = { PATH: '/fixture/bin', HOME: '/fixture/home', LANG: 'zh_CN.UTF-8', NODE_OPTIONS: '--require /unrelated', GH_TOKEN: 'github-sentinel',
     GITHUB_TOKEN: 'other-owner-sentinel', UNRELATED_DATABASE_PASSWORD: 'database-sentinel', DATABASE_URL: 'database-url-sentinel', NODE_PATH: '/ambient/modules',
     DEEPSEEK_API_KEY: 'raw-upstream-text-sentinel', VOLCENGINE_ARK_API_KEY: 'raw-upstream-media-sentinel', WORKLOOM_KEYS_FILE: '/raw/upstream.env',
-    WORKLOOM_ACCESS_TOKEN: 'member-sentinel', WORKLOOM_DESKTOP_LOGIN_KEY: 'bootstrap-sentinel', WORKLOOM_BASE_URL: 'http://127.0.0.1:12345',
+    WORKLOOM_ACCESS_TOKEN: 'member-sentinel', WORKLOOM_MEDIA_DIR: '/fixture/media', WORKLOOM_DESKTOP_LOGIN_KEY: 'bootstrap-sentinel', WORKLOOM_BASE_URL: 'http://127.0.0.1:12345',
     WORKLOOM_EDIT_JOBS_ROOT: '/fixture/jobs', WORKLOOM_EDIT_STUDIO_ROOT: '/fixture/studio', WORKLOOM_BUDGET_GATEWAY_TOKEN: 'relay-sentinel',
     WORKLOOM_BUDGET_TASK_ID: 'task-sentinel', WORKLOOM_BUDGET_APPROVED_MICRO_CNY: '12', LLM_BASE_URL: 'http://127.0.0.1:23456', ARK_BASE_URL: 'http://127.0.0.1:23456/api/v3' };
-  for (const phase of ['plan', 'start', 'status', 'repair', 'continue']) {
+  for (const phase of ['plan', 'start', 'status', 'repair', 'continue', 'cover']) {
     const selected = selectEditAgentEnvironment(env, phase);
     for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'UNRELATED_DATABASE_PASSWORD', 'DATABASE_URL', 'NODE_OPTIONS', 'NODE_PATH', 'DEEPSEEK_API_KEY', 'VOLCENGINE_ARK_API_KEY', 'WORKLOOM_KEYS_FILE']) assert.equal(selected[key], undefined, phase + ': ' + key);
+    assert.equal(selected.WORKLOOM_DESKTOP_LOGIN_KEY, undefined);
+    assert.equal(selected.WORKLOOM_MEDIA_DIR, phase === 'plan' ? undefined : env.WORKLOOM_MEDIA_DIR);
     assert.equal(selected.PATH, env.PATH); assert.equal(selected.WORKLOOM_DEV_AUTO_LOGIN, '0');
     assert.equal(selected.WORKLOOM_ACCESS_TOKEN, phase === 'plan' ? undefined : env.WORKLOOM_ACCESS_TOKEN);
     assert.equal(selected.WORKLOOM_BUDGET_GATEWAY_TOKEN, phase === 'continue' ? env.WORKLOOM_BUDGET_GATEWAY_TOKEN : undefined);
@@ -118,6 +120,112 @@ test('start returns a stable job promptly, concurrent same-key input submits onc
   assert.equal(continued.state, 'awaiting_approval'); assert.equal(existsSync(join(f.jobs, a.jobId, 'continue-dispatch.json')), false);
   assert.equal(f.requests.filter(req => req.path.endsWith('.start')).length, 1);
   for (const file of files(f.jobs)) { assert.equal(statSync(file).mode & 0o777, 0o600); assert.equal(readFileSync(file, 'utf8').includes(f.env.WORKLOOM_ACCESS_TOKEN), false); }
+});
+test('HappyWan plan and start bind a text-only request, and neither new nor legacy agent receipts launch Film', async t => {
+  const f = await fixture(t);
+  const brief = { videoModelId: 'happywan', duration: 17, character: 'none', aspectRatio: '16:9', audio: true, productionRequirements: {
+    resolution: '480p', frameRate: 24, subtitleMode: 'none', nativeAudio: true, openWithCover: false, titleCard: false, durationToleranceFrames: 1 } };
+  const intent = '做17秒纯风景短片';
+  const plan = await f.call('plan', { intent, brief });
+  assert.deepEqual(plan.input.metadata.brief, brief);
+  assert.deepEqual(f.requests, []);
+  const job = await f.call('start', { idempotencyKey: randomUUID(), intent, brief, authorization: auth });
+  const directory = join(f.jobs, job.jobId);
+  await eventually(() => existsSync(join(directory, 'start-result.json')));
+  assert.deepEqual(f.requests[0].input, plan.input);
+  const request = { jobId: job.jobId, authorization: { mediaGeneration: true } };
+  f.current('awaiting_approval');
+  assert.equal((await f.call('continue', request)).state, 'awaiting_approval');
+  f.current('finished');
+  const file = join(directory, 'studio-start.json'), receipt = JSON.parse(readFileSync(file));
+  assert.equal(receipt.videoModelId, 'happywan');
+  for (const legacy of [false, true]) {
+    if (legacy) {
+      delete receipt.videoModelId;
+      writeFileSync(file, JSON.stringify(receipt));
+    }
+    const ready = await f.call('status', { jobId: job.jobId });
+    assert.equal(ready.state, 'preproduction_archived');
+    assert.match(ready.next.join(' '), /render-project\.mts --model happywan/u);
+    const blocked = await f.call('continue', request);
+    assert.equal(blocked.state, 'continuation_blocked');
+    assert.equal(blocked.code, 'RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED');
+    assert.equal(blocked.projectId, start.projectId);
+    assert.equal(blocked.delivered, false);
+    assert.match(blocked.next.join(' '), /render-project\.mts --model happywan/u);
+    assert.equal(existsSync(join(directory, 'continue-dispatch.json')), false);
+  }
+  // A queued legacy worker must independently check the immutable job even without the new receipt field.
+  writeFileSync(join(directory, 'continue-dispatch.json'), JSON.stringify({ action: 'continue', ...request }), { mode: 0o600 });
+  await runEditAgentWorker(job.jobId, 'continue', { env: f.env, root });
+  const result = JSON.parse(readFileSync(join(directory, 'continue-result.json')));
+  assert.equal(result.code, 'RENDER_PROJECT_MODEL_HAPPYWAN_REQUIRED');
+  assert.match((await f.call('status', { jobId: job.jobId })).next.join(' '), /render-project\.mts --model happywan/u);
+  assert.equal(existsSync(join(directory, 'film-continuation.json')), false);
+  assert.equal(f.requests.filter(req => req.method === 'POST').length, 1);
+});
+test('invalid HappyWan inputs are rejected before agent start and job creation', async t => {
+  const f = await fixture(t);
+  const input = { idempotencyKey: randomUUID(), intent: '做17秒产品视频', authorization: auth, brief: { videoModelId: 'happywan' } };
+  await assert.rejects(f.call('start', input), { code: 'HAPPYWAN_PROFILE_INVALID' });
+  assert.deepEqual(readdirSync(f.jobs), []);
+  assert.deepEqual(f.requests, []);
+});
+test('Edit bridge never dispatches a cover worker without the original Film journal and a fixed plan', async t => {
+  const f = await fixture(t);
+  const { jobId } = await f.call('start', { idempotencyKey: randomUUID(), intent: '做17秒商品广告', authorization: auth });
+  const directory = join(f.jobs, jobId);
+  await eventually(() => existsSync(join(directory, 'start-result.json')));
+  const request = { jobId, authorization: { mediaGeneration: true } };
+  for (const extra of [{ coverPlan: '/private/plan.json' }, { coverTitleLayer: '../layer.png' }, { action: 'cover' }]) {
+    await assert.rejects(f.call('continue', { ...request, ...extra }), { code: 'EDIT_INPUT_INVALID' });
+  }
+  writeFileSync(join(directory, 'cover-dispatch.json'), JSON.stringify({ ...request, action: 'cover' }), { mode: 0o600 });
+  await runEditAgentWorker(jobId, 'cover', { env: f.env, root });
+  assert.equal(JSON.parse(readFileSync(join(directory, 'cover-result.json'))).code, 'FILM_COVER_DRAFT_REQUIRED');
+  assert.equal(existsSync(join(directory, 'continue-dispatch.json')), false);
+  assert.equal(f.requests.filter(r => r.method === 'POST').length, 1);
+});
+
+test('Edit cover draft uses the original job and one local worker with no relay or free-form paths', async t => {
+  const f = await fixture(t);
+  const { jobId } = await f.call('start', { idempotencyKey: randomUUID(), intent: '做17秒商品广告', authorization: auth });
+  const directory = join(f.jobs, jobId), source = join(f.base, 'bridge-fixture'), tools = join(source, 'scripts/tools');
+  await eventually(() => existsSync(join(directory, 'start-result.json')));
+  mkdirSync(tools, { recursive: true });
+  symlinkSync(join(root, 'node_modules'), join(source, 'node_modules'), 'dir');
+  // Keep the real detached Agent worker. Stub only its native Film subprocess,
+  // whose decoding, approval and cover proof contracts have separate tests.
+  writeFileSync(join(tools, 'edit-agent-worker.mjs'), `import { runEditAgentWorker } from ${JSON.stringify(new URL('./lib/edit-agent-workflow.mjs', import.meta.url).href)};
+    await runEditAgentWorker(process.argv[3], process.argv[5], {root: process.cwd()});`);
+  writeFileSync(join(tools, 'codex-video-workflow.mjs'), `import { readFileSync, writeFileSync } from 'node:fs';
+    import { dirname, join } from 'node:path';
+    const args = process.argv.slice(2), dir = dirname(args[args.indexOf('--receipt') + 1]);
+    if (args.includes('--continue')) writeFileSync(join(dir, 'invocation.json'), JSON.stringify({
+      args, relay: Boolean(process.env.WORKLOOM_BUDGET_GATEWAY_TOKEN)
+    }), {flag:'wx', mode:0o600});
+    console.log(readFileSync(join(dir, 'native-reply.json'), 'utf8'));`);
+  f.env.WORKLOOM_BUDGET_GATEWAY_TOKEN = 'fixture-budget-token-only';
+  const invoke = () => invokeEditWorkflow('edit.video.workflow.continue',
+    { jobId, authorization: { mediaGeneration: true } }, { env: f.env, root: source });
+  const reply = data => writeFileSync(join(directory, 'native-reply.json'), JSON.stringify(data), { mode: 0o600 });
+  reply({ state: 'finished', delivered: true, delivery: { technicalQuality: 'passed' } });
+  await assert.rejects(invoke(), { code: 'EDIT_DELIVERY_UNVERIFIED' });
+  reply({ state: 'delivery_unverified', delivered: false, errorCode: 'DELIVERY_COVER_DRAFT' });
+  assert.equal((await invoke()).state, 'delivery_unverified');
+  assert.equal(existsSync(join(directory, 'cover-dispatch.json')), false);
+  for (const name of ['film-continuation.json', 'cover-plan.json', 'cover-title-layer.png']) {
+    writeFileSync(join(directory, name), 'fixture', { mode: 0o600 });
+  }
+  await Promise.all([invoke(), invoke()]);
+  await eventually(() => existsSync(join(directory, 'cover-result.json')));
+  const call = JSON.parse(readFileSync(join(directory, 'invocation.json')));
+  assert.equal(call.relay, false);
+  assert.deepEqual(call.args, ['--continue', '--receipt', join(directory, 'studio-start.json'),
+    '--cover-plan', join(directory, 'cover-plan.json'), '--cover-title-layer', join(directory, 'cover-title-layer.png')]);
+  assert.equal((await invoke()).state, 'continuation_blocked');
+  assert.equal(existsSync(join(directory, 'continue-dispatch.json')), false);
+  assert.equal(f.requests.filter(r => r.method === 'POST').length, 1);
 });
 test('lost native start ACK retains original unknown receipt and repeated calls never submit again', async t => {
   const f = await fixture(t, { unknown: true }), input = { idempotencyKey: randomUUID(), intent: '做17秒商品广告', authorization: auth };

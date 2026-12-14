@@ -6,6 +6,7 @@ import type { MediaModel, VideoGenParams } from "./types.js";
 import type { Scope } from "./db.js";
 import type { RenderScriptLike } from "./submit.js";
 import { SubmissionError, submissionRequestHash } from "./submission-ledger.js";
+import { HAPPY_WAN_CREATE, compactHappyWanPrompt, happyWanBase, happyWanBody } from "./happywan.js";
 import { resolveProviderModel } from "./catalog.js";
 
 export interface CompiledProviderRequest {
@@ -18,7 +19,7 @@ export interface CompiledProviderRequest {
   bodyJson: string;
   payloadHash: string;
 }
-export interface ProviderEndpointOptions { baseUrl?: string; webhookUrl?: string }
+export interface ProviderEndpointOptions { workspaceId?: string; baseUrl?: string; webhookUrl?: string }
 
 /** 数组保序、对象键排序；拒绝 JSON 不能忠实表达的输入。 */
 export function canonicalRenderJson(value: unknown): string {
@@ -38,7 +39,7 @@ export function canonicalRenderJson(value: unknown): string {
   return JSON.stringify(sort(value));
 }
 export function renderSha256(value: string | Buffer): string { return createHash("sha256").update(value).digest("hex"); }
-export function supportsCompiledRequest(provider: string): boolean { return ["seedance", "seedream", "higgsfield", "muapi"].includes(provider); }
+export function supportsCompiledRequest(provider: string): boolean { return ["happywan", "seedance", "seedream", "higgsfield", "muapi"].includes(provider); }
 
 function providerPayloadHash(
   { provider, providerModel, endpoint, method }: Pick<CompiledProviderRequest, "provider" | "providerModel" | "endpoint" | "method">,
@@ -47,14 +48,31 @@ function providerPayloadHash(
   return renderSha256(canonicalRenderJson({ provider, providerModel, endpoint, method, body }));
 }
 
+/** Read the prompt actually in the POST, not a script label or a negative
+ * prompt. Qualify only a body preserving the entire approved prompt. */
+export function verifiedProviderPrompt(request: CompiledProviderRequest, payloadHash: string, source: string): string {
+  const body = request.body;
+  const text = request.provider === "happywan" ? (body.input as Record<string, unknown> | undefined)?.prompt
+    : request.provider === "seedance" ? (Array.isArray(body.content) && body.content[0]?.type === "text" ? body.content[0].text : null)
+    : body.prompt;
+  const expected = request.provider === "happywan" ? compactHappyWanPrompt(source) : source;
+  if (!expected || text !== expected || request.method !== "POST" || request.schemaVersion !== "workloom.provider-request/v1"
+    || request.payloadHash !== payloadHash || request.bodyJson !== canonicalRenderJson(body)
+    || providerPayloadHash(request, body) !== payloadHash) {
+    throw new SubmissionError("PROVIDER_TEXT_MISMATCH", "最终请求正文、模型或请求摘要与授权内容不符");
+  }
+  return expected;
+}
+
 /** Used only to find a previously dispatched job for reconciliation. */
 export function previousSeedanceCameraFixedPayloadHash(compiled: CompiledProviderRequest, params: VideoGenParams): string | null {
-  if (!providerRejectsCameraFixed(compiled.provider, compiled.providerModel)) return null;
+  if (compiled.provider !== "seedance" || !providerRejectsCameraFixed(compiled.provider, compiled.providerModel)) return null;
   const original = Object.hasOwn(params.extra ?? {}, "camera_fixed") ? params.extra?.camera_fixed : params.cameraFixed;
   return original === false ? providerPayloadHash(compiled, { ...compiled.body, camera_fixed: false }) : null;
 }
 
 export function providerEndpointOptions(provider: string, env: NodeJS.ProcessEnv): ProviderEndpointOptions {
+  if (provider === "happywan") return { workspaceId: env.HAPPYWAN_WORKSPACE_ID?.trim() };
   if (provider === "seedance") return { baseUrl: env.SEEDANCE_ENDPOINT?.trim() || undefined };
   if (provider === "seedream") return { baseUrl: env.SEEDREAM_ENDPOINT?.trim() || env.SEEDANCE_ENDPOINT?.trim() || undefined };
   if (provider === "higgsfield") return { baseUrl: env.HF_BASE_URL?.trim() || undefined, webhookUrl: env.HF_WEBHOOK_URL?.trim() || undefined };
@@ -69,7 +87,10 @@ export function compileProviderRequest(provider: string, req: GenRequest, option
   if (!model) throw new SubmissionError("REQUEST_INVALID", "缺少供应商模型标识");
   let endpoint: string;
   let body: Record<string, unknown>;
-  if (provider === "seedance") {
+  if (provider === "happywan") {
+    endpoint = happyWanBase(options.workspaceId) + HAPPY_WAN_CREATE;
+    body = happyWanBody(model, req.prompt, p);
+  } else if (provider === "seedance") {
     const omitCameraFixed = providerRejectsCameraFixed(provider, model);
     if (omitCameraFixed && [p.cameraFixed, p.extra?.camera_fixed].some((value) => value !== undefined && value !== false)) {
       throw new SubmissionError("SEEDANCE_CAMERA_FIXED_UNSUPPORTED", "Seedance 2.5 不支持 camera_fixed，当前请求不能保持固定机位意图");
@@ -167,6 +188,7 @@ export function compileRenderRequest(input: {
     prompt, estimatedUnits: input.params.durationSec ?? 5, refId: input.script.id,
     params: { ...input.params, providerModel: resolveProviderModel(input.model, input.env) },
   }, providerEndpointOptions(input.model.provider, input.env));
+  verifiedProviderPrompt(compiled, compiled.payloadHash, prompt);
   const script = input.script;
   const requestHash = submissionRequestHash({ version: 2, scope: input.scope,
     script: { id: script.id, projectId: script.project_id, shotId: script.shot_id, key: script.script_key,

@@ -5,8 +5,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { continueNativeFilm, FilmContinuationError, readFilmContinuation } from "./lib/codex-video-film.mjs";
+import { HAPPY_WAN_NEXT, HAPPY_WAN_REQUIRED, requiresHappyWanService } from "./lib/codex-video-route.mjs";
 import { fileURLToPath } from "node:url";
 import { parseEditLoopbackApi, WorkflowError, withVerifiedEditService } from "./lib/edit-service-session.mjs";
+import { latestProjectRun, preproductionMetrics, readServiceProgress, requireRenderSigning, serviceFilmContinuation } from "./lib/service-film-workflow.mjs";
 import { normalizeExplicitBriefDuration, normalizePrdProductionProfile } from "../../packages/video-studio/src/prd-authority.ts";
 
 const PRODUCT = "workloom-video-edit-orca";
@@ -22,12 +24,14 @@ const digestPattern = /^[a-f0-9]{64}$/;
 const shortText = ["title", "product", "category", "audience", "platform", "aspectRatio", "aspect_ratio", "description", "tone", "purpose"];
 const briefFields = new Set([...shortText, "duration", "brand", "productionRequirements", "requirements", "character", "characters",
   "segmentContract", "account", "accountId", "voice", "sound", "audio", "dialogue", "constraints", "references", "assets",
-  "productId", "scenePolicy", "language", "style", "targetAudience", "specialRequirements"]);
+  "productId", "scenePolicy", "language", "style", "targetAudience", "specialRequirements", "videoModelId"]);
 const USAGE = [
   "node --import tsx scripts/tools/codex-video-workflow.mjs --intent '<用户原话>' [--brief <JSON文件>]",
   "同一命令加 --execute --api http://127.0.0.1:PORT --receipt <私有目录中的绝对回执路径>",
   "node --import tsx scripts/tools/codex-video-workflow.mjs --status --receipt <同一回执绝对路径>",
-  "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径>",
+  "node --import tsx scripts/tools/codex-video-workflow.mjs --continue --receipt <同一回执绝对路径> [--cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]]",
+  "--continue --service-post --receipt <原回执> 只核对当前服务全部原片并执行本机后期。",
+  "HappyWan 纯文本前期须明确 brief.videoModelId=happywan、character=none、480p/24fps 及完整 productionRequirements。渲染走正式服务。",
 ].join("\n");
 
 function check(condition, code) { if (!condition) throw new WorkflowError(code); }
@@ -41,14 +45,16 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    check(["--intent", "--brief", "--api", "--receipt", "--execute", "--status", "--continue"].includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
-    if (["--execute", "--status", "--continue"].includes(flag)) args[flag] = true;
+    check(["--intent", "--brief", "--api", "--receipt", "--execute", "--status", "--continue", "--service-post", "--cover-plan", "--cover-title-layer"]
+      .includes(flag) && !Object.hasOwn(args, flag), "ARGUMENTS_INVALID");
+    if (["--execute", "--status", "--continue", "--service-post"].includes(flag)) args[flag] = true;
     else {
       const value = argv[++i];
       check(typeof value === "string" && value.trim() && (flag === "--intent" || !value.startsWith("--")), "ARGUMENTS_INVALID");
       args[flag] = value;
     }
   }
+  check((!args["--service-post"] || args["--continue"]) && (!args["--cover-plan"] || args["--continue"]) && (!args["--cover-title-layer"] || args["--cover-plan"]), "ARGUMENTS_INVALID");
   if (args["--api"]) {
     args["--api"] = parseEditLoopbackApi(args["--api"]);
   }
@@ -107,6 +113,24 @@ function explicitSeconds(intent) {
   return values.values().next().value;
 }
 
+function requireTextOnly(intent, brief) {
+  // An omitted cast selects the default portrait in Studio. Text-only requests must explicitly opt out.
+  const code = "HAPPYWAN_TEXT_ONLY_REQUIRED";
+  check(typeof brief.character === "string" && /^(?:none|无|无人|无人物|无角色)$/iu.test(brief.character.trim()), code);
+  check(brief.characters === undefined || Array.isArray(brief.characters) && brief.characters.length === 0, code);
+  const mediaKey = /^(?:references?|assets?|reference(?:image|video|audio)(?:s|urls?)?|portrait(?:s|path|url)?|(?:first|last)frame(?:url|path)?)$/iu;
+  const inspect = value => {
+    if (typeof value === "string") check(!/(?:asset|image):\/\/|data:(?:image|audio|video)\//iu.test(value), code);
+    else if (Array.isArray(value)) value.forEach(inspect);
+    else if (object(value)) for (const [key, item] of Object.entries(value)) {
+      if (mediaKey.test(key.replaceAll(/[_-]/gu, ""))) check(Array.isArray(item) && item.length === 0, code);
+      inspect(item);
+    }
+  };
+  inspect(intent);
+  inspect(brief);
+}
+
 export function buildStudioInput(intent, brief = {}) {
   check(typeof intent === "string" && intent.trim() && intent.length <= 2000 && !/[\0]/u.test(intent), "INTENT_INVALID");
   check(object(brief) && Buffer.byteLength(JSON.stringify(brief)) <= 64 * 1024
@@ -121,6 +145,9 @@ export function buildStudioInput(intent, brief = {}) {
     else check(value === null || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value), "BRIEF_INVALID");
   };
   inspect(brief);
+  const happyWan = brief.videoModelId === "happywan";
+  check(!Object.hasOwn(brief, "videoModelId") || happyWan, "BRIEF_INVALID");
+  check(happyWan || !requiresHappyWanService({ intent, brief }), "HAPPYWAN_EXPLICIT_MODEL_REQUIRED");
   for (const key of shortText) {
     if (Object.hasOwn(brief, key)) check(typeof brief[key] === "string" && brief[key].trim() && brief[key].length <= 16_384 && !brief[key].includes("\0"), "BRIEF_INVALID");
   }
@@ -135,7 +162,14 @@ export function buildStudioInput(intent, brief = {}) {
     check(!Object.hasOwn(brief, "duration") || brief.duration !== null, "BRIEF_INVALID");
     briefSeconds = normalizeExplicitBriefDuration(brief.duration);
     normalizePrdProductionProfile({ brief });
-  } catch { throw new WorkflowError("BRIEF_INVALID"); }
+  } catch { throw new WorkflowError(happyWan ? "HAPPYWAN_PROFILE_INVALID" : "BRIEF_INVALID"); }
+  if (happyWan) {
+    const { nativeAudio } = brief.productionRequirements;
+    check(brief.audio === undefined || brief.audio === nativeAudio, "HAPPYWAN_PROFILE_INVALID");
+    requireTextOnly(intent, brief);
+    // G6 consumes brief.audio while the delivery contract consumes productionRequirements.nativeAudio.
+    brief = { ...brief, audio: nativeAudio };
+  }
   // A complete brief can contain per-scene timings, dialogue timings or product facts.
   // Only a stated total overrides that explicit header; never reinterpret every number as a new target.
   const durationText = intent.normalize("NFKC");
@@ -215,9 +249,12 @@ async function launch(args) {
   check(!configuredToken || configuredToken.length < 16 || !request.includes(configuredToken), "CREDENTIAL_IN_INPUT");
   if (!args["--execute"]) return envelope("plan", { previewOnly: true, requestSha256, durationSeconds, officialEntry: START, input });
   const token = memberToken(), api = args["--api"], path = privateReceiptPath(args["--receipt"]);
-  const marker = envelope("start_unknown", { api, requestSha256, durationSeconds,
+  const happyWan = input.metadata.brief.videoModelId === "happywan";
+  const marker = envelope("start_unknown", { api, requestSha256, durationSeconds, ...(happyWan ? { videoModelId: "happywan" } : {}),
     next: ["从正式 Studio 项目列表和归档核对是否已有登记。禁止因缺回执而重复提交。"] });
   return withVerifiedEditService(api, token, async (call, service) => {
+    if (happyWan) requireRenderSigning(service);
+    if (happyWan) check(service.videoStudio?.deferRender === true, "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
     const configuredStudio = process.env.WORKLOOM_EDIT_STUDIO_ROOT;
     if (configuredStudio !== undefined) {
       let info;
@@ -281,20 +318,73 @@ async function status(args) {
     && ["marketing", "narrative"].includes(receipt.pipeline), "RECEIPT_INVALID");
   const job = { receipt, receiptPath: path, root: ROOT };
   const currentFilm = await readFilmContinuation(job);
-  if (currentFilm) return filmEnvelope(receipt, currentFilm);
+  const coverPlan = args["--cover-plan"], coverTitleLayer = args["--cover-title-layer"];
+  if (currentFilm && !(coverPlan && currentFilm.state === "delivery_unverified"
+    && currentFilm.errorCode === "DELIVERY_COVER_DRAFT")) return filmEnvelope(receipt, currentFilm);
   const token = memberToken();
   // Resolve source identity before opening the short-lived, authenticated Studio connection.
   const sourceCommit = args["--continue"] ? cleanSourceCommit() : null;
   return withVerifiedEditService(api, token, async (call, service) => {
     let archive;
-    const result = await readStudioStatus(receipt, token, call, value => { archive = value; });
-    if (!args["--continue"] || result.state !== "preproduction_archived") return result;
+    const linked = service.videoStudio?.serviceFilm === 1;
+    const result = await readStudioStatus(receipt, token, call, value => { archive = value; }, linked);
+    if (result.state !== "preproduction_archived") return result;
+    if (linked) {
+      const active = { ...receipt, runId: result.runId };
+      const source = result.source;
+      let progress;
+      try { progress = await readServiceProgress({ call, service, receipt: active, source }); }
+      catch (error) { return { ...result, state: "render_unverified", errorCode: error.code ?? "SERVICE_SOURCE_UNVERIFIED",
+        next: [STATUS, ARCHIVE, "核对当前服务任务和媒资原件，不重复生成。"] }; }
+      const stages = { originalRunId: result.originalRunId, originalStudioStatus: result.originalStudioStatus,
+        originalAttempt: result.originalAttempt, currentAttempt: source.attempt, renderProgress: progress.progress,
+        preproductionMetrics: result.preproductionMetrics, renderMetrics: progress.metrics,
+        ...(progress.serviceProof ? { postAllowed: progress.postAllowed } : {}),
+        ...(progress.cinematography ? { cinematography: progress.cinematography } : {}) };
+      if (progress.serviceProof) {
+        const recheck = () => withVerifiedEditService(api, token, async (query, current) => {
+          check(current.sourceCommit === service.sourceCommit && current.videoStudio?.deferRender === true
+            && current.videoStudio.workDirSha256 === service.videoStudio.workDirSha256, "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
+          const currentArchive = await query(ARCHIVE, { projectId: active.projectId });
+          const fresh = matchingArchiveRecord(currentArchive, active);
+          check(fresh?.attempt === source.attempt && fresh.outputSha256 === source.outputSha256, "SERVICE_SOURCE_CHANGED_BEFORE_FILM");
+          const proof = await readServiceProgress({ call: query, service: current, receipt: active, source: fresh });
+          return { archive: currentArchive, production: await query(PRODUCTION_SHOTS, { projectId: active.projectId }),
+            serviceProof: proof.serviceProof, postAllowed: proof.postAllowed };
+        });
+        const post = await serviceFilmContinuation({ ...job, receipt: active, root: ROOT, service, archive, source,
+          progress, call, execute: Boolean(args["--continue"]), sourceCommit, coverPlan, coverTitleLayer, recheck });
+        if (!post) return { ...result, ...stages, state: "service_post_ready", servicePostOnly: true,
+          next: !progress.postAllowed ? ["当前凭据仅可查询，需本工作区写权限才能开始共享后期。"]
+            : ["--continue --service-post --receipt <原回执>", "仅使用已签发原件进行本机后期，不重新提交镜头。"] };
+        return { ...filmEnvelope(active, post), ...stages, servicePostOnly: true, serviceReceiptSha256: post.serviceReceiptSha256 };
+      }
+      if (progress.state !== "preproduction_archived") return { ...result, ...stages, state: progress.state,
+        next: ["video.production.serviceFilm", "按原镜号核对审批、提交、轮询和入库状态。禁止盲目重投。"] };
+      Object.assign(result, stages);
+      if (result.originalRunId && !requiresHappyWanService(receipt)) return { ...result, ...stages, state: "project_retry_archived",
+        next: ["从最新运行或其正式授权作业继续。原工作单只跟踪新版本，不能复用旧任务的生成授权。"] };
+    }
+    check(!args["--service-post"], "SERVICE_POST_NOT_READY");
+    if (!args["--continue"]) return result;
+    check(!requiresHappyWanService(receipt), HAPPY_WAN_REQUIRED);
     check(sourceCommit, "EDIT_CLEAN_SOURCE_COMMIT_REQUIRED");
     check(service.sourceCommit === sourceCommit, "EDIT_SERVICE_REVISION_MISMATCH");
     const project = { projectId: receipt.projectId };
     const production = await call(PRODUCTION_SHOTS, project);
-    const refreshSource = async () => ({ archive: await call(ARCHIVE, project), production: await call(PRODUCTION_SHOTS, project) });
-    const continued = await continueNativeFilm({ ...job, archiveReceipt: result.source, archive, production, service, sourceCommit, refreshSource });
+    const refresh = async query => ({ archive: await query(ARCHIVE, project), production: await query(PRODUCTION_SHOTS, project) });
+    // Local cover recovery may have decoded the whole draft since the first
+    // Studio query. Reauthenticate on a newly verified product connection.
+    const refreshSource = currentFilm ? () => withVerifiedEditService(api, token, async (query, active) => {
+      check(active.sourceCommit === sourceCommit && active.videoStudio?.deferRender === true
+        && active.videoStudio.workDirSha256 === service.videoStudio.workDirSha256, "EDIT_STUDIO_HANDOFF_CONFIGURATION_MISMATCH");
+      const status = await query(STATUS, { runId: receipt.runId });
+      check(status?.runId === receipt.runId && status.projectId === receipt.projectId && status.status === "finished"
+        && !status.pendingApprovalId, "CURRENT_PREPRODUCTION_NOT_VERIFIED");
+      return refresh(query);
+    }) : () => refresh(call);
+    const continued = await continueNativeFilm({ ...job, archiveReceipt: result.source, archive, production, service,
+      sourceCommit, refreshSource, coverPlan, coverTitleLayer, resumeCover: Boolean(currentFilm) });
     return filmEnvelope(receipt, continued);
   });
 }
@@ -312,10 +402,13 @@ function filmEnvelope(receipt, result) {
   const fields = { delivered, projectId: receipt.projectId, runId: receipt.runId, pipeline: receipt.pipeline,
     requestSha256: receipt.requestSha256, shotlistSha256, sourceCommit };
   return state === "finished" ? envelope(state, { ...fields, delivery }) : envelope(state, { ...fields, errorCode,
-    next: ["从同一作业的 Film 日志和当前交付回读对账。继续查询不重复提交。"] });
+    next: errorCode === "DELIVERY_COVER_DRAFT" && state === "delivery_unverified"
+      ? ["当前为母版草稿。封面设计师核对现有镜头并提交设计稿。仅在原作业内继续本地后期，禁止重投。",
+        "--continue --receipt <原回执> --cover-plan <同目录设计稿绝对路径> [--cover-title-layer <同目录透明PNG绝对路径>]"]
+      : ["从同一作业的 Film 日志和当前交付回读对账。继续查询不重复提交。"] });
 }
 
-async function readStudioStatus(receipt, token, call, observeArchive) {
+async function readStudioStatus(receipt, token, call, observeArchive, linked) {
   const identity = { projectId: receipt.projectId, runId: receipt.runId, pipeline: receipt.pipeline, requestSha256: receipt.requestSha256 };
   const readback = [ARCHIVE, "回读本工作区原项目和运行，勿重复启动。"];
   let actual;
@@ -324,22 +417,38 @@ async function readStudioStatus(receipt, token, call, observeArchive) {
   if (!object(actual) || actual.runId !== receipt.runId || actual.projectId !== receipt.projectId) {
     return envelope("status_unavailable", { ...identity, errorCode: actual === null ? "STUDIO_STATUS_NOT_FOUND" : "STUDIO_STATUS_MISMATCH", next: readback });
   }
+  let archive;
+  if (linked && ["failed", "aborted", "finished"].includes(actual.status)) {
+    try {
+      const latest = await latestProjectRun(receipt, actual, call);
+      archive = latest.archive;
+      Object.assign(identity, latest.link);
+      actual = latest.actual;
+    } catch (error) { return envelope("preproduction_source_unverified", { ...identity,
+      errorCode: error.code ?? "STUDIO_RETRY_UNVERIFIED", next: readback }); }
+  }
   const studioStatus = ["running", "awaiting_approval", "finished", "failed", "aborted"].includes(actual.status) ? actual.status : "unrecognized";
   const stage = validId(actual.currentGate) && (!token || !actual.currentGate.includes(token)) ? actual.currentGate : null;
   const pendingApprovalId = validId(actual.pendingApprovalId) && (!token || !actual.pendingApprovalId.includes(token)) ? actual.pendingApprovalId : null;
-  const current = { ...identity, studioStatus, currentGate: stage, pendingApprovalId, errorPresent: Boolean(actual.error) };
+  const current = { ...identity, studioStatus, currentGate: stage, pendingApprovalId, errorPresent: Boolean(actual.error),
+    ...(linked ? { preproductionMetrics: preproductionMetrics(archive, receipt.runId, actual.runId) } : {}) };
   if (studioStatus === "awaiting_approval" || actual.pendingApprovalId) {
     return envelope("awaiting_approval", { ...current, next: ["在本机产品页核对并处理当前正式审批，再用原回执回读。"] });
   }
+  if (linked && ["failed", "aborted"].includes(studioStatus)) return envelope("preproduction_failed", {
+    ...current, next: [ARCHIVE, "核对当前失败记录后通过同一项目的正式恢复入口继续。"],
+  });
   if (studioStatus !== "finished") return envelope(studioStatus === "running" ? "preproduction_running" : "status_unavailable", {
     ...current, next: studioStatus === "running" ? [STATUS] : [ARCHIVE, "在 Studio 查看原错误，使用正式恢复入口。"],
   });
-  let archive;
-  try { archive = await call(ARCHIVE, { projectId: receipt.projectId }); }
+  try { archive ??= await call(ARCHIVE, { projectId: receipt.projectId }); }
   catch (error) { return envelope("preproduction_source_unverified", { ...current, errorCode: error.code, next: readback }); }
-  const source = matchingArchiveRecord(archive, receipt);
+  const source = matchingArchiveRecord(archive, identity);
   if (!source || token && source.outputSha256.includes(token)) return envelope("preproduction_source_unverified", { ...current, next: [ARCHIVE, "核对同轮最新前期尝试和档案，不进入付费渲染。"] });
   observeArchive(archive);
+  if (requiresHappyWanService(receipt)) {
+    return envelope("preproduction_archived", { ...current, source, videoModelId: "happywan", next: HAPPY_WAN_NEXT });
+  }
   return envelope("preproduction_archived", { ...current, source,
     next: [PRODUCTION_SHOTS, "--continue --receipt <本次原回执>", "按 " + GUIDE + " 核对本轮渲染授权后继续。"] });
 }
@@ -351,10 +460,11 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     else {
       const result = await (args["--status"] || args["--continue"] ? status(args) : launch(args));
       console.log(JSON.stringify(result, null, 2));
-      if (["start_unknown", "receipt_persistence_failed", "status_unavailable", "preproduction_source_unverified", "film_dispatch_unknown", "film_interrupted", "delivery_unverified"].includes(result.state)) process.exitCode = 1;
+      if (["start_unknown", "receipt_persistence_failed", "status_unavailable", "preproduction_source_unverified", "render_unverified", "render_failed", "film_dispatch_unknown", "film_interrupted", "delivery_unverified"].includes(result.state)) process.exitCode = 1;
     }
   } catch (error) {
-    console.error(JSON.stringify({ code: error instanceof WorkflowError || error instanceof FilmContinuationError ? error.code : "WORKFLOW_FAILED", delivered: false }));
+    const code = error instanceof WorkflowError || error instanceof FilmContinuationError ? error.code : "WORKFLOW_FAILED";
+    console.error(JSON.stringify({ code, delivered: false, ...(code === HAPPY_WAN_REQUIRED ? { next: HAPPY_WAN_NEXT } : {}) }));
     process.exitCode = 2;
   }
 }

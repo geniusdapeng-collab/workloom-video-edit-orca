@@ -90,7 +90,9 @@ node scripts/tools/edit-agent-setup.mjs --client codex \
 
 该命令只向标准输出生成配置，不连接服务，不调用模型，也不修改客户端文件。支持 `--client codex`、`qoder` 和通用 `stdio` 配方。Node 必须满足本仓声明的运行时版本，路径中的中文、空格和引号按配置格式编码。三个非秘密服务/目录参数均须具备；省略命令行参数时只读取对应进程环境：`WORKLOOM_BASE_URL`、`WORKLOOM_EDIT_JOBS_ROOT`、`WORKLOOM_EDIT_STUDIO_ROOT`。缺项直接报出错误码，不扫描 `.env` 或其他作业目录补值。
 
-安装需额外给出 `--install --config /abs/path/to/config`；父目录必须已存在且归当前用户。安装只增加指定名称的 MCP 服务器，默认名称 `workloom-video-edit`，可用 `--server-name` 为不同实例分开命名。现有模型 provider、其他 MCP 服务器和全局权限设置保留。已安装的相同配置再次运行不改文件；同名服务器的设置不同就拒绝。修改现有文件前保存原字节的 `0600` 备份，结果返回 `backupPath`。符号链接、硬链接、不安全路径、并发安装锁或不支持的 TOML 布局均拒绝；遇到 `EDIT_SETUP_TOML_MANUAL_MERGE_REQUIRED` 时，人工审阅默认生成的片段后按客户端正规编辑器合并。不会改全局 approval、sandbox、trust 或 alwaysAllow。
+使用[服务原片续办](service-film.md)时，请额外为客户端配置与当前服务一致的 `WORKLOOM_MEDIA_DIR`。配置生成器只写作业和归档目录，媒资路径可按下方示例加入对应服务器的环境。媒资根目录摘要不匹配时，后期会停止并报告 `SERVICE_MEDIA_ROOT_MISMATCH`。
+
+安装需额外给出 `--install --config /abs/path/to/config`；父目录必须已存在且归当前用户。安装只增加指定名称的 MCP 服务器，默认名称 `workloom-video-edit-orca`，可用 `--server-name` 为不同实例分开命名。现有模型 provider、其他 MCP 服务器和全局权限设置保留。已安装的相同配置再次运行不改文件；同名服务器的设置不同就拒绝。修改现有文件前保存原字节的 `0600` 备份，结果返回 `backupPath`。符号链接、硬链接、不安全路径、并发安装锁或不支持的 TOML 布局均拒绝；遇到 `EDIT_SETUP_TOML_MANUAL_MERGE_REQUIRED` 时，人工审阅默认生成的片段后按客户端正规编辑器合并。不会改全局 approval、sandbox、trust 或 alwaysAllow。
 
 ```bash
 # 看过上面的生成结果后，在同一命令后增加以下参数才写入：
@@ -155,6 +157,8 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
 
 CLI 用 `describe <id>` 读取实际 JSON Schema，以 `invoke <id> --input-file FILE` 或 `--input-file -` 提交 JSON。MCP 对应名称把能力 ID 中的点改为下划线并加 `workloom_`，例如 `workloom_edit_video_workflow_plan`。API、目录和秘密由操作者环境决定，不在工具请求里传路径或地址。完整对话顺序和示例见 [工作台正式流程 §3.0](ai-video-workbench-guide.md#30-ai-办公-agent-使用同一条原生流程)。
 
+**默认封面要出现在成片开头。** 由封面设计师依据本次镜头和标题完成 `cover-plan.json`，按需配套透明的 `cover-title-layer.png`，两者均放在 `WORKLOOM_EDIT_JOBS_ROOT/<jobId>/` 内。媒体接续只读这些固定名称。若收到 `delivery_unverified` 和 `DELIVERY_COVER_DRAFT`，保留当前母版，补齐设计稿后沿用同一作业和已取得的授权再次调用 `continue`，只对原片做本地后期。使用终端时按[工作台指南 §3.3.1](ai-video-workbench-guide.md#331-设计封面并在原作业完成后期)传 `--cover-plan`。验收须回读 `delivery.coverVerified:true` 和 `delivery.coverMode`，再核对视频首帧、时长及发布清单。仅在原合同明确要求时交独立封面或免封面。
+
 连接 MCP 不启动前期，也不授予付费或对外发布权限。`authorization` 的 true 值是对已经取得的任务授权的声明；客户端不能替用户凭空批准。`pending`、`start_unknown`、`preproduction_archived` 和前期 `finished` 都没有完成成片交付。只有回读当前媒体质检且 `delivered:true` 才能报告完成。原生媒体预算当前仍有统一逐镜时长与既有任务上限约束；不兼容时返回实际阻塞，工作台不得修改镜头计划来适配预算。
 
 ---
@@ -172,13 +176,14 @@ startup_timeout_sec = 60
 # 值只存在于启动 Codex 的受控环境，配置只列名称。
 env_vars = ["WORKLOOM_ACCESS_TOKEN", "WORKLOOM_BUDGET_GATEWAY_TOKEN", "WORKLOOM_BUDGET_TASK_ID", "WORKLOOM_BUDGET_APPROVED_MICRO_CNY", "LLM_BASE_URL", "ARK_BASE_URL"]
 
-[mcp_servers.workloom-video-edit.env]
+[mcp_servers.workloom-video-edit-orca.env]
 WORKLOOM_PRODUCT_ROOT = "/abs/path/to/workloom-video-edit-orca"
 # 服务与目录必须对应同一 Edit 实例。
 WORKLOOM_BASE_URL = "http://127.0.0.1:9650"
 WORKLOOM_DEV_AUTO_LOGIN = "0"
 WORKLOOM_EDIT_JOBS_ROOT = "/abs/path/to/private/agent-jobs"
 WORKLOOM_EDIT_STUDIO_ROOT = "/abs/path/to/private/studio"
+WORKLOOM_MEDIA_DIR = "/abs/path/to/private/media"
 ```
 
 重启或重载客户端，用 `codex mcp list` 或客户端工具列表核对服务器。先调用 `workloom_growth_video_workbench_guide`，参数 `{}`。收到正确产品身份和正文摘要后，调用 `workloom_edit_agent_doctor`，再按原话出计划。令牌只通过受控进程环境传入；接入配置不写 Ark 或文本模型密钥。 [OpenAI 官方 MCP 文档](https://learn.chatgpt.com/docs/extend/mcp)
@@ -200,7 +205,8 @@ Qoder CLI 使用 `mcpServers` JSON。默认本机项目文件为 `.qoder/setting
         "WORKLOOM_BASE_URL": "http://127.0.0.1:9650",
         "WORKLOOM_DEV_AUTO_LOGIN": "0",
         "WORKLOOM_EDIT_JOBS_ROOT": "/abs/path/to/private/agent-jobs",
-        "WORKLOOM_EDIT_STUDIO_ROOT": "/abs/path/to/private/studio"
+        "WORKLOOM_EDIT_STUDIO_ROOT": "/abs/path/to/private/studio",
+        "WORKLOOM_MEDIA_DIR": "/abs/path/to/private/media"
       }
     }
   }
